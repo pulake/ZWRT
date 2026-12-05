@@ -426,7 +426,10 @@ jobs:
       - name: Clean broken downloads
         # 只清掉 0 字节/半截文件；完整文件交给 make download 校验，哈希不符它会自行重下，
         # 镜像缺包时回退 git 已有 GITHUB_TOKEN 认证，不会再撞 403。
-        run: find dl -type f -size -1k -delete 2>/dev/null; ls dl 2>/dev/null | wc -l
+        run: |
+          mkdir -p dl
+          find dl -type f -size -1k -delete 2>/dev/null || true
+          ls dl 2>/dev/null | wc -l || true
 
       - name: Download source packages
         run: |
