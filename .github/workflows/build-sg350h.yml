@@ -51,7 +51,7 @@ on:
         type: boolean
         default: false
       with_vantage:
-        description: '选装 Vantage 主题 + 仪表盘'
+        description: '选装 Vantage 全套（主题 + 仪表盘 + traffic/aps/tailscale 页面）'
         required: false
         type: boolean
         default: false
@@ -62,11 +62,6 @@ on:
         default: false
       with_lumen:
         description: '选装 Lumen 边缘网关（luci-app-lumen：DDNS/证书/反代/端口转发）'
-        required: false
-        type: boolean
-        default: false
-      with_vantage_extras:
-        description: '选装 Vantage 附加页（traffic / aps / tailscale）'
         required: false
         type: boolean
         default: false
@@ -112,7 +107,6 @@ env:
   WITH_VANTAGE: ${{ github.event.inputs.with_vantage || 'false' }}
   WITH_GHBOOST: ${{ github.event.inputs.with_ghboost || 'false' }}
   WITH_LUMEN: ${{ github.event.inputs.with_lumen || 'false' }}
-  WITH_VANTAGE_EXTRAS: ${{ github.event.inputs.with_vantage_extras || 'false' }}
   WITH_FWUPDATE: ${{ github.event.inputs.with_fwupdate || 'false' }}
   WITH_THEME_AEROWRT: ${{ github.event.inputs.with_theme_aerowrt || 'false' }}
   WITH_LXC: ${{ github.event.inputs.with_lxc || 'false' }}
@@ -280,12 +274,16 @@ jobs:
             add_pkg luci-i18n-rtp2httpd-zh-cn
           fi
 
-          # 选装：Vantage 主题 + 仪表盘
+          # 选装：Vantage 全套（主题 + 仪表盘 + 三个附加页）
           if [ "${WITH_VANTAGE}" = "true" ]; then
-            echo "--- 选装 Vantage ---"
+            echo "--- 选装 Vantage 全套 ---"
             want luci-theme-vantage
             add_pkg luci-i18n-vantage-theme-zh-cn
             want luci-app-vantage
+            # 三个附加页都依赖 luci-app-vantage，主程序上面已选中
+            want luci-app-vantage-traffic
+            want luci-app-vantage-aps
+            want luci-app-vantage-tailscale
             # rpcd/ucode 子包无独立目录，显式按符号写入兜底（Kconfig 通常会自动 select）。
             for dep in rpcd rpcd-mod-iwinfo rpcd-mod-ucode ucode-mod-uci ucode-mod-ubus ucode-mod-fs ucode-mod-rtnl ucode-mod-nl80211; do
               add_pkg "$dep"
@@ -323,14 +321,6 @@ jobs:
           if [ "${WITH_LUMEN}" = "true" ]; then
             echo "--- 选装 lumen ---"
             want luci-app-lumen
-          fi
-          if [ "${WITH_VANTAGE_EXTRAS}" = "true" ]; then
-            echo "--- 选装 Vantage 附加页 ---"
-            # 三个子包都依赖 luci-app-vantage，一起选中避免只装到一半
-            add_pkg luci-app-vantage
-            want luci-app-vantage-traffic
-            want luci-app-vantage-aps
-            want luci-app-vantage-tailscale
           fi
           if [ "${WITH_FWUPDATE}" = "true" ]; then
             echo "--- 选装 fwupdate ---"
@@ -586,13 +576,13 @@ jobs:
               echo "- **Vantage 仪表盘**（选装）：LuCI 首页概览（设备/上联/端口/站点状态）"
             fi
             if has_pkg luci-app-vantage-traffic; then
-              echo "- **Vantage 流量页**（选装）：Vantage 主题下的实时流量 / 上下行统计视图"
+              echo "- **Vantage 流量页**（随 Vantage 全套编入）：主题内实时流量 / 上下行统计视图"
             fi
             if has_pkg luci-app-vantage-aps; then
-              echo "- **Vantage 接入点页**（选装）：客户端与接入点概览（本机无无线，仅显示有线客户端）"
+              echo "- **Vantage 接入点页**（随 Vantage 全套编入）：客户端 / 接入点概览（本机无无线，只显示有线客户端）"
             fi
             if has_pkg luci-app-vantage-tailscale; then
-              echo "- **Vantage Tailscale 页**（选装）：Tailscale 状态与控制入口，需自行登录组网"
+              echo "- **Vantage Tailscale 页**（随 Vantage 全套编入）：Tailscale 状态与控制入口，需自行登录组网"
             fi
             if has_pkg luci-app-lumen; then
               echo "- **Lumen 边缘网关**（选装）：LuCI「服务 → Lumen」，内置 DDNS / ACME 证书 / 反向代理 / 端口转发，复用系统 OpenSSL 与 nftables，不加额外端口"
