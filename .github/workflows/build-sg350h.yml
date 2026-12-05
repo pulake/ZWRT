@@ -60,6 +60,31 @@ on:
         required: false
         type: boolean
         default: false
+      with_lumen:
+        description: '选装 Lumen 边缘网关（luci-app-lumen：DDNS/证书/反代/端口转发）'
+        required: false
+        type: boolean
+        default: false
+      with_vantage_extras:
+        description: '选装 Vantage 附加页（traffic / aps / tailscale）'
+        required: false
+        type: boolean
+        default: false
+      with_fwupdate:
+        description: '选装固件更新前端（luci-app-fwupdate）'
+        required: false
+        type: boolean
+        default: false
+      with_theme_aerowrt:
+        description: '选装 AeroWrt 主题（luci-theme-aerowrt）'
+        required: false
+        type: boolean
+        default: false
+      with_lxc:
+        description: '选装 LXC 容器（luci-app-lxc，占用较大）'
+        required: false
+        type: boolean
+        default: false
       extra_packages:
         description: '其他额外软件包（空格分隔，例如：luci-app-openclash aria2）'
         required: false
@@ -86,6 +111,11 @@ env:
   WITH_RTP2HTTPD: ${{ github.event.inputs.with_rtp2httpd || 'false' }}
   WITH_VANTAGE: ${{ github.event.inputs.with_vantage || 'false' }}
   WITH_GHBOOST: ${{ github.event.inputs.with_ghboost || 'false' }}
+  WITH_LUMEN: ${{ github.event.inputs.with_lumen || 'false' }}
+  WITH_VANTAGE_EXTRAS: ${{ github.event.inputs.with_vantage_extras || 'false' }}
+  WITH_FWUPDATE: ${{ github.event.inputs.with_fwupdate || 'false' }}
+  WITH_THEME_AEROWRT: ${{ github.event.inputs.with_theme_aerowrt || 'false' }}
+  WITH_LXC: ${{ github.event.inputs.with_lxc || 'false' }}
   EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages || '' }}
   OUT_DIR: bin/targets/zte/zx279133
 
@@ -157,8 +187,8 @@ jobs:
           fi
           cat feeds.conf.default
           # 上游偶尔会改写自己的分支历史，feeds.conf.default 里的 ^sha pin 随之失效，
-          # git 会报 "upload-pack: not our ref <sha>" 并让整步以 1 退出（编译根本到不了）。
-          # 先按原 pin 拉；失败则去掉 ^sha 跟随分支重试，保证能继续构建。
+          # git 会报 "upload-pack: not our ref <sha>"，整步以 1 退出、编译根本到不了。
+          # 先按原 pin 拉；失败则去掉 ^sha 跟随分支重试。
           if ! ./scripts/feeds update -a; then
             echo "::warning::feeds update 失败，疑似上游 pin 失效，去掉 ^sha 后重试"
             sed -i -E 's#^(src-git \S+ https?://\S+\.git)\^[0-9a-f]+#\1#' feeds.conf.default
@@ -287,6 +317,32 @@ jobs:
             want dae
             want dae-geoip
             want dae-geosite
+          fi
+
+          # 仓库新增可选插件（均为 DEFAULT:=n，需显式勾选）
+          if [ "${WITH_LUMEN}" = "true" ]; then
+            echo "--- 选装 lumen ---"
+            want luci-app-lumen
+          fi
+          if [ "${WITH_VANTAGE_EXTRAS}" = "true" ]; then
+            echo "--- 选装 Vantage 附加页 ---"
+            # 三个子包都依赖 luci-app-vantage，一起选中避免只装到一半
+            add_pkg luci-app-vantage
+            want luci-app-vantage-traffic
+            want luci-app-vantage-aps
+            want luci-app-vantage-tailscale
+          fi
+          if [ "${WITH_FWUPDATE}" = "true" ]; then
+            echo "--- 选装 fwupdate ---"
+            want luci-app-fwupdate
+          fi
+          if [ "${WITH_THEME_AEROWRT}" = "true" ]; then
+            echo "--- 选装 AeroWrt 主题 ---"
+            want luci-theme-aerowrt
+          fi
+          if [ "${WITH_LXC}" = "true" ]; then
+            echo "--- 选装 LXC ---"
+            want luci-app-lxc
           fi
 
           # 其他自定义软件包
@@ -529,6 +585,27 @@ jobs:
             if has_pkg luci-app-vantage; then
               echo "- **Vantage 仪表盘**（选装）：LuCI 首页概览（设备/上联/端口/站点状态）"
             fi
+            if has_pkg luci-app-vantage-traffic; then
+              echo "- **Vantage 流量页**（选装）：Vantage 主题下的实时流量 / 上下行统计视图"
+            fi
+            if has_pkg luci-app-vantage-aps; then
+              echo "- **Vantage 接入点页**（选装）：客户端与接入点概览（本机无无线，仅显示有线客户端）"
+            fi
+            if has_pkg luci-app-vantage-tailscale; then
+              echo "- **Vantage Tailscale 页**（选装）：Tailscale 状态与控制入口，需自行登录组网"
+            fi
+            if has_pkg luci-app-lumen; then
+              echo "- **Lumen 边缘网关**（选装）：LuCI「服务 → Lumen」，内置 DDNS / ACME 证书 / 反向代理 / 端口转发，复用系统 OpenSSL 与 nftables，不加额外端口"
+            fi
+            if has_pkg luci-app-fwupdate; then
+              echo "- **fwupdate**（选装）：固件更新前端，可在 LuCI 内检查并升级固件"
+            fi
+            if has_pkg luci-theme-aerowrt; then
+              echo "- **AeroWrt 主题**（选装）：可在 LuCI「系统 → 语言和界面」切换"
+            fi
+            if has_pkg luci-app-lxc; then
+              echo "- **LXC 容器**（选装）：LuCI「服务 → LXC 容器」，需自备 rootfs 镜像，建议插 U 盘扩展存储"
+            fi
           } >> "${EXTRA_NOTE}"
 
           if [ -s "${EXTRA_NOTE}" ]; then
@@ -589,4 +666,3 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           ls -lh release >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-#（注：内容由AI生成）
