@@ -1,0 +1,221 @@
+name: Sync Upstream
+
+# 定时把上游 fxfall/ZWRT 的 master 拉进自己的 fork，保持线性历史（rebase，不产生 merge 提交）。
+#
+# 三条硬约束：
+#   1. 只推自己的仓库（origin = 当前 fork），全程不碰 upstream，绝不向上游提交任何东西。
+#      upstream 在这里只是「只读的 fetch 源」，脚本里不存在任何 push 到 upstream 的路径。
+#   2. 不改动本地新增文件：本仓库相对上游多出来的文件（工作流、自己加的 package 等）
+#      都来自本地提交，rebase 会把它们原样重放；推之前还会逐个比对 blob 哈希，
+#      有任何丢失或内容变化就直接中止，不推。
+#   3. 冲突不猜：rebase 一旦冲突立即 abort 并失败退出，绝不会用 -X ours 之类
+#      的选项把上游改动悄悄吞掉。看 Summary 里的冲突文件列表，手工处理即可。
+
+on:
+  schedule:
+    # 18:00 UTC = 次日 02:00 北京时间
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '只演练不推送（看会同步哪些提交）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  # 上游：只 fetch，永不 push
+  UPSTREAM_URL: https://github.com/fxfall/ZWRT.git
+  UPSTREAM_BRANCH: master
+  LOCAL_BRANCH: master
+  DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+
+jobs:
+  sync:
+    name: Rebase onto upstream
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.LOCAL_BRANCH }}
+          fetch-depth: 0
+          # 用 GITHUB_TOKEN 显式配置，避免凭据残留在 remote 里
+          persist-credentials: false
+
+      - name: Sync
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          # origin 带 token 才能推；upstream 保持匿名只读地址
+          git remote set-url origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "${UPSTREAM_URL}"
+
+          echo "--- 拉取上游（强制更新引用，兼容上游改写历史） ---"
+          git fetch --no-tags upstream \
+            "+refs/heads/${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
+          UP_SHA="$(git rev-parse "refs/remotes/upstream/${UPSTREAM_BRANCH}")"
+          echo "上游 head: ${UP_SHA}"
+
+
+          if git merge-base --is-ancestor "${UP_SHA}" HEAD; then
+            echo "已经包含上游全部提交，无需同步"
+            {
+              echo "### 同步结果：已是最新"
+              echo ""
+              echo "上游 \`${UP_SHA:0:9}\` 已在当前 master 中，本次未产生任何提交。"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          # ---------- 同步前的基线快照 ----------
+          OUR_BEFORE="$(git rev-list --count "${UP_SHA}..HEAD")"
+          MERGE_BEFORE="$(git rev-list --merges --count "${UP_SHA}..HEAD")"
+          # 本地独有文件（上游没有、只存在于本 fork 的文件）
+          : > /tmp/local-only.txt
+          comm -13 \
+            <(git ls-tree -r --name-only "${UP_SHA}" | sort) \
+            <(git ls-tree -r --name-only HEAD          | sort) \
+            > /tmp/local-only.txt
+          # 记录这些文件的 blob 哈希，rebase 后逐个复核
+          : > /tmp/local-only.blob.before
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            printf '%s  %s\n' "$(git rev-parse "HEAD:${f}")" "$f" >> /tmp/local-only.blob.before
+          done < /tmp/local-only.txt
+
+          echo "本地领先提交数: ${OUR_BEFORE}"
+          echo "本地独有文件数: $(wc -l < /tmp/local-only.txt)"
+          echo "上游新增提交数: $(git rev-list --count "HEAD..${UP_SHA}")"
+
+          # ---------- rebase ----------
+          if ! git rebase "${UP_SHA}"; then
+            # 先抓冲突文件，再真正回滚；set -e 下每一步都兜底，避免残留半途状态
+            CONFLICTS="$(git diff --name-only --diff-filter=U 2>/dev/null || true)"
+            git rebase --abort >/dev/null 2>&1 || true
+            echo "::error::rebase 冲突，已回滚，未推送任何东西"
+            {
+              echo "### 同步失败：rebase 冲突"
+              echo ""
+              echo "已执行 \`git rebase --abort\` 回滚，fork 保持原样，没有推送。"
+              echo ""
+              echo "冲突文件："
+              if [ -z "${CONFLICTS}" ]; then
+                echo "  - （git 未报具体冲突文件，请查看上方 rebase 输出）"
+              else
+                printf '%s\n' "${CONFLICTS}" | sed 's/.*/  - `&`/'
+              fi
+              echo ""
+              echo "处理办法（本地执行）："
+              echo '```bash'
+              echo 'git fetch upstream'
+              echo 'git rebase upstream/master'
+              echo '# 解决冲突后 git add -u && git rebase --continue'
+              echo 'git push --force-with-lease origin master'
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+
+          # ---------- 推之前的三项校验 ----------
+          fail=0
+
+          if ! git merge-base --is-ancestor "${UP_SHA}" HEAD; then
+            echo "::error::rebase 后上游 head 不在历史里"
+            fail=1
+          fi
+
+          OUR_AFTER="$(git rev-list --count "${UP_SHA}..HEAD")"
+          if [ "${OUR_AFTER}" != "${OUR_BEFORE}" ]; then
+            echo "::error::本地提交数量变了（${OUR_BEFORE} -> ${OUR_AFTER}），疑似丢了提交"
+            fail=1
+          fi
+
+          MERGE_AFTER="$(git rev-list --merges --count "${UP_SHA}..HEAD")"
+          if [ "${MERGE_AFTER}" -gt "${MERGE_BEFORE}" ]; then
+            echo "::error::rebase 后出现了 ${MERGE_AFTER} 个 merge 提交"
+            fail=1
+          fi
+
+          # 本地独有文件必须原样还在（内容哈希一致）
+          : > /tmp/local-only.blob.after
+          while read -r _hash f; do
+            [ -n "${f:-}" ] || continue
+            if ! new="$(git rev-parse "HEAD:${f}" 2>/dev/null)"; then
+              echo "::error::本地独有文件在 rebase 后消失: ${f}"
+              fail=1
+              continue
+            fi
+            if [ "$new" != "$_hash" ]; then
+              echo "::error::本地独有文件内容被改动: ${f}"
+              fail=1
+            fi
+            printf '%s  %s\n' "$new" "$f" >> /tmp/local-only.blob.after
+          done < /tmp/local-only.blob.before
+
+          if [ "$fail" -ne 0 ]; then
+            {
+              echo "### 同步失败：安全校验未通过"
+              echo ""
+              echo "rebase 结果不符合约束，已放弃推送，本地工作区会被 runner 丢弃，fork 不受影响。"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+
+          # ---------- 推送 ----------
+          OLD_ORIGIN="$(git ls-remote origin "refs/heads/${LOCAL_BRANCH}" | cut -f1)"
+          echo "origin/${LOCAL_BRANCH} 当前: ${OLD_ORIGIN:-<空>}"
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "dry_run=true，跳过推送"
+            PUSH_RESULT="演练模式，未推送"
+          elif [ -z "${OLD_ORIGIN}" ]; then
+            # 远程分支还不存在（首次同步），普通推送即可
+            git push origin "HEAD:refs/heads/${LOCAL_BRANCH}"
+            PUSH_RESULT="已推送（远程分支原本为空）"
+          elif git merge-base --is-ancestor "${OLD_ORIGIN}" HEAD 2>/dev/null; then
+            # 纯快进，不需要 force
+            git push origin "HEAD:refs/heads/${LOCAL_BRANCH}"
+            PUSH_RESULT="已快进推送"
+          else
+            # rebase 改写了本地提交的父提交，必须带 lease 强推；
+            # lease 绑定旧值，origin 若被别人动过会直接失败而不是覆盖
+            git push --force-with-lease="refs/heads/${LOCAL_BRANCH}:${OLD_ORIGIN}" \
+              origin "HEAD:refs/heads/${LOCAL_BRANCH}"
+            PUSH_RESULT="已 rebase 后强推（force-with-lease）"
+          fi
+
+          NEW_SHA="$(git rev-parse HEAD)"
+          {
+            echo "### 同步完成：${PUSH_RESULT}"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 上游 head | \`${UP_SHA:0:9}\` |"
+            echo "| 同步前 master | \`${OLD_ORIGIN:0:9}\` |"
+            echo "| 同步后 master | \`${NEW_SHA:0:9}\` |"
+            echo "| 并入的上游提交 | $(git rev-list --count "${OLD_ORIGIN:-HEAD}..${UP_SHA}" 2>/dev/null || echo '?') 个 |"
+            echo "| 保留的本地提交 | ${OUR_AFTER} 个（同步前 ${OUR_BEFORE}） |"
+            echo "| 本地独有文件 | $(wc -l < /tmp/local-only.txt) 个，全部校验通过 |"
+            echo "| merge 提交 | $(git rev-list --merges --count "${UP_SHA}..HEAD") 个 |"
+            echo ""
+            echo "并入的上游提交："
+            git log --no-merges --format='- `%h` %s' "${OLD_ORIGIN}..${UP_SHA}" | head -30
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "同步完成：${OLD_ORIGIN} -> ${NEW_SHA}"
