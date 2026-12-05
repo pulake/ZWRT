@@ -21,10 +21,10 @@ on:
           - zte_g7615
           - zte_g7615av5
       with_initramfs:
-        description: '同时生成 initramfs.itb（内存启动 / 救砖调试用）'
+        description: '同时生成 initramfs.itb（救砖/内存启动试用，会多约 8~10 分钟）'
         required: false
         type: boolean
-        default: true
+        default: false
       with_iptv:
         description: '选装 ZTE IPTV 管理（luci-app-zte-iptv）'
         required: false
@@ -98,7 +98,7 @@ concurrency:
 env:
   TZ: Asia/Shanghai
   DEVICE: ${{ github.event.inputs.device || 'star_sg350h' }}
-  WITH_INITRAMFS: ${{ github.event.inputs.with_initramfs || 'true' }}
+  WITH_INITRAMFS: ${{ github.event.inputs.with_initramfs || 'false' }}
   WITH_IPTV: ${{ github.event.inputs.with_iptv || 'false' }}
   WITH_PRISM: ${{ github.event.inputs.with_prism || 'false' }}
   WITH_FLOWPROXY: ${{ github.event.inputs.with_flowproxy || 'false' }}
@@ -111,6 +111,10 @@ env:
   WITH_THEME_AEROWRT: ${{ github.event.inputs.with_theme_aerowrt || 'false' }}
   WITH_LXC: ${{ github.event.inputs.with_lxc || 'false' }}
   EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages || '' }}
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 3G
+  CCACHE_COMPRESS: true
+  CCACHE_COMPILERCHECK: content
   OUT_DIR: bin/targets/zte/zx279133
 
 jobs:
@@ -150,6 +154,14 @@ jobs:
             zlib1g-dev file wget bc cpio ccache pkg-config xz-utils zstd \
             patch perl bzip2
 
+      - name: Setup git auth for GitHub
+        # 匿名 git clone 走共享 runner IP，很容易撞 "403: rate limit exceeded"；
+        # 源码回退（如 lucihttp 无镜像 tarball 时改走 git）需要认证才稳。
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          git config --global advice.detachedHead false
+          export GIT_TERMINAL_PROMPT=0
+
       - name: Restore ccache
         # 缓存只是加速手段，恢复/解包失败不应让整次构建失败
         continue-on-error: true
@@ -162,6 +174,20 @@ jobs:
           restore-keys: |
             ccache-v2-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**', 'package/zte/**') }}-
             ccache-v2-${{ env.DEVICE }}-
+
+      - name: Restore toolchain and host tools
+        # 省掉每次重建 toolchain + host 工具（约 20~25 分钟），这是历史上最长的一段。
+        # 换 feeds 后可能部分失效，make 会自动增量补齐；缓存失败不影响构建。
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            build_dir/host
+            build_dir/toolchain-*
+          key: toolchain-v1-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**', 'package/zte/**') }}
+          restore-keys: |
+            toolchain-v1-${{ env.DEVICE }}-
 
       - name: Update and install feeds
         run: |
@@ -392,23 +418,29 @@ jobs:
         uses: actions/cache@v4
         with:
           path: dl
-          key: dl-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**', 'package/zte/**') }}
+          # v2 键：旧缓存里混进过与 MIRROR_HASH 不符的同名 tarball，不复用。
+          key: dl-v2-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'package/zte/**') }}
           restore-keys: |
-            dl-${{ env.DEVICE }}-
-            dl-
+            dl-v2-${{ env.DEVICE }}-
+
+      - name: Clean broken downloads
+        # 只清掉 0 字节/半截文件；完整文件交给 make download 校验，哈希不符它会自行重下，
+        # 镜像缺包时回退 git 已有 GITHUB_TOKEN 认证，不会再撞 403。
+        run: find dl -type f -size -1k -delete 2>/dev/null; ls dl 2>/dev/null | wc -l
 
       - name: Download source packages
         run: |
           set -o pipefail
           make download -j8 2>&1 | tail -n 50 || {
-            echo "::warning::并行下载失败，改为单线程重试"
+            echo "::warning::并行下载失败，单线程重试"
+            find dl -type f -size -1k -delete 2>/dev/null || true
             make download -j1 V=s 2>&1 | tail -n 80
           }
 
       - name: Build firmware
         run: |
           set -e -o pipefail
-          make -j"$(nproc)" 2>&1 | tee build.log || {
+          make -j"$(( $(nproc) + 1 ))" 2>&1 | tee build.log || {
             echo "::warning::并行编译失败，改用单线程 V=s 重试（增量编译，只重编失败部分）"
             make -j1 V=s 2>&1 | tee -a build.log
           }
