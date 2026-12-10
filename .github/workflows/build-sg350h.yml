@@ -4,6 +4,8 @@ name: Build SG350H Firmware
 # 默认机型 star_sg350h，输出 bin/targets/zte/zx279133；选装开关见 workflow_dispatch inputs
 # 成功自动建 Release：tag=<机型>-<时间戳>，固件名插编译日期，重建 sha256sums
 # 固定内置 ttyd / upnp(+miniupnpd) / 中文包；设计要点见各步骤内注释
+# WiFi（主线 mt76 开源驱动）：带 MT7916 的机型编入 kmod-mt7915e + MT7916 固件 + wpad；
+#   仅 zte_g7615v2 / zte_f7615uv3b / zte_g7615av5 / zte_g7615 生效，其余机型不受影响
 
 on:
   workflow_dispatch:
@@ -31,6 +33,11 @@ on:
         required: false
         type: boolean
         default: false
+      with_wifi:
+        description: '带 WiFi 机型编入 mt76 无线驱动（仅 g7615v2/f7615uv3b/g7615av5/g7615 生效）'
+        required: false
+        type: boolean
+        default: true
       with_iptv:
         description: '选装 ZTE IPTV 管理（luci-app-zte-iptv）'
         required: false
@@ -110,6 +117,7 @@ env:
   TZ: Asia/Shanghai
   DEVICE: ${{ github.event.inputs.device || 'star_sg350h' }}
   WITH_INITRAMFS: ${{ github.event.inputs.with_initramfs || 'false' }}
+  WITH_WIFI: ${{ github.event.inputs.with_wifi || 'true' }}
   WITH_IPTV: ${{ github.event.inputs.with_iptv || 'false' }}
   WITH_PRISM: ${{ github.event.inputs.with_prism || 'false' }}
   WITH_FLOWPROXY: ${{ github.event.inputs.with_flowproxy || 'false' }}
@@ -294,6 +302,22 @@ jobs:
           add_pkg() { echo "CONFIG_PACKAGE_$1=y" >> .config; }
           WANTED=""
           want() { add_pkg "$1"; WANTED="${WANTED} $1"; }
+
+          # ===== WiFi（主线 mt76 开源驱动）=====
+          # 仅带 MT7916 硬件的机型编入；zte-mtwifi-support 负责从只读 "wlan" 分区
+          # 提取工厂 caldata 并准备好 mt76 需要的 EEPROM 切片。
+          if [ "${WITH_WIFI}" = "true" ]; then
+            case "${DEVICE}" in
+              zte_g7615v2|zte_f7615uv3b|zte_g7615av5|zte_g7615)
+                echo "--- WiFi：主线 mt76 驱动（kmod-mt7915e + MT7916 固件）---"
+                want kmod-mt7915e
+                want kmod-mt7916-firmware
+                want zte-mtwifi-support
+                want wpad-basic-mbedtls
+                # LuCI 无线配置界面在 luci-mod-network / luci-mod-admin-full 中，随默认固件已带
+                ;;
+            esac
+          fi
 
           echo "--- 固定内置插件 ---"
           # miniupnpd 是虚拟包（真实包为 -nftables / -iptables），由 luci-app-upnp 的 +miniupnpd 带出；
@@ -559,6 +583,7 @@ jobs:
 
           case "${DEVICE}" in
             star_sg350h) WIFI_NOTE="本机型（STAR SG350H）无无线模块，无 WiFi SSID / 密码" ;;
+            zte_g7615v2|zte_f7615uv3b|zte_g7615av5|zte_g7615) WIFI_NOTE="MT7916 Wi-Fi 6（主线 mt76 驱动）：首次开机在 LuCI「网络 → 无线」设置 SSID / 密码" ;;
             *)           WIFI_NOTE="WiFi 以机型与实际配置为准（首次开机可在 LuCI 中设置）" ;;
           esac
 
@@ -650,6 +675,10 @@ jobs:
               echo "- **LXC 容器**（选装）：LuCI「服务 → LXC 容器」，需自备 rootfs 镜像，建议插 U 盘扩展存储"
             fi
           } >> "${EXTRA_NOTE}"
+
+          case "${DEVICE}" in
+            zte_g7615v2|zte_f7615uv3b|zte_g7615av5|zte_g7615) echo "- **WiFi 驱动**：主线 mt76（kmod-mt7915e + MT7916 固件），开源方案" >> "${EXTRA_NOTE}" ;;
+          esac
 
           if [ -s "${EXTRA_NOTE}" ]; then
             {
