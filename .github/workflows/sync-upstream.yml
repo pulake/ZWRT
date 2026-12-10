@@ -5,9 +5,11 @@ name: Sync Upstream
 # 三条硬约束：
 #   1. 只推自己的仓库（origin = 当前 fork），全程不碰 upstream，绝不向上游提交任何东西。
 #      upstream 在这里只是「只读的 fetch 源」，脚本里不存在任何 push 到 upstream 的路径。
-#   2. 不改动本地新增文件：本仓库相对上游多出来的文件（工作流、自己加的 package 等）
-#      都来自本地提交，rebase 会把它们原样重放；推之前还会逐个比对 blob 哈希，
-#      有任何丢失或内容变化就直接中止，不推。
+#   2. 不改动本地新增文件：由本地提交新增/重命名进来的文件（工作流、自己加的
+#      package 等），rebase 会把它们原样重放；推之前逐个比对 blob 哈希，
+#      有任何丢失或内容变化就中止，不推。
+#      注意：上游曾存在、后来删除而 fork 尚未同步的残留文件，不属于本地资产，
+#      rebase 后随上游删除而消失是正常结果，不参与上述校验。
 #   3. 冲突不猜：rebase 一旦冲突立即 abort 并失败退出，绝不会用 -X ours 之类
 #      的选项把上游改动悄悄吞掉。看 Summary 里的冲突文件列表，手工处理即可。
 
@@ -86,21 +88,34 @@ jobs:
           # ---------- 同步前的基线快照 ----------
           OUR_BEFORE="$(git rev-list --count "${UP_SHA}..HEAD")"
           MERGE_BEFORE="$(git rev-list --merges --count "${UP_SHA}..HEAD")"
-          # 本地独有文件（上游没有、只存在于本 fork 的文件）
+          # 本地独有文件（上游当前没有、只存在于本 fork 的文件）
           : > /tmp/local-only.txt
           comm -13 \
             <(git ls-tree -r --name-only "${UP_SHA}" | sort) \
             <(git ls-tree -r --name-only HEAD          | sort) \
             > /tmp/local-only.txt
-          # 记录这些文件的 blob 哈希，rebase 后逐个复核
+
+          # 注意：comm -13 会把「上游曾经有、后来删除，而 fork 因未同步仍残留」
+          # 的文件也算成"本地独有"。这类文件并不是本地资产：rebase 后随上游删除
+          # 而消失是正确行为，不能判为失败。典型例子是上游 bc411d5993 改用原生
+          # mt76、删除 out-of-tree mtwifi 时移除的那批文件。
+          # 因此只保护「本地领先提交里真正新增(A)/重命名(R)进来的文件」：
+          git log --no-merges --diff-filter=AR \
+            --format='COMMIT %H' --name-only "${UP_SHA}..HEAD" \
+            | awk '/^COMMIT /{next} NF{print}' | sort -u > /tmp/local-added-set.txt
+          comm -12 /tmp/local-only.txt /tmp/local-added-set.txt > /tmp/local-protect.txt
+
+          # 只记录受保护文件的 blob 哈希，rebase 后逐个复核
           : > /tmp/local-only.blob.before
           while IFS= read -r f; do
             [ -n "$f" ] || continue
             printf '%s  %s\n' "$(git rev-parse "HEAD:${f}")" "$f" >> /tmp/local-only.blob.before
-          done < /tmp/local-only.txt
+          done < /tmp/local-protect.txt
 
           echo "本地领先提交数: ${OUR_BEFORE}"
           echo "本地独有文件数: $(wc -l < /tmp/local-only.txt)"
+          echo "  其中本地新增（受保护）: $(wc -l < /tmp/local-protect.txt)"
+          echo "  上游删除残留（随同步移除）: $(( $(wc -l < /tmp/local-only.txt) - $(wc -l < /tmp/local-protect.txt) ))"
           echo "上游新增提交数: $(git rev-list --count "HEAD..${UP_SHA}")"
 
           # ---------- rebase ----------
@@ -211,7 +226,8 @@ jobs:
             echo "| 同步后 master | \`${NEW_SHA:0:9}\` |"
             echo "| 并入的上游提交 | $(git rev-list --count "${OLD_ORIGIN:-HEAD}..${UP_SHA}" 2>/dev/null || echo '?') 个 |"
             echo "| 保留的本地提交 | ${OUR_AFTER} 个（同步前 ${OUR_BEFORE}） |"
-            echo "| 本地独有文件 | $(wc -l < /tmp/local-only.txt) 个，全部校验通过 |"
+            echo "| 本地新增文件（已校验） | $(wc -l < /tmp/local-protect.txt) 个，全部原样保留 |"
+            echo "| 上游删除残留（随同步移除） | $(( $(wc -l < /tmp/local-only.txt) - $(wc -l < /tmp/local-protect.txt) )) 个 |"
             echo "| merge 提交 | $(git rev-list --merges --count "${UP_SHA}..HEAD") 个 |"
             echo ""
             echo "并入的上游提交："
