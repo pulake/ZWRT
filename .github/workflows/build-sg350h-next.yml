@@ -1,0 +1,761 @@
+name: Build ZWRT Next Firmware
+
+# ZWRT Next v3.0 固件编译 + 自动发布（源码 fxfall/ZWRT 的 next 分支）
+# 默认机型 star_sg350h，输出 bin/targets/zte/zx279133；选装开关见 workflow_dispatch inputs
+# 成功自动建 Release：tag=<机型>-next-<时间戳>，固件名插编译日期，重建 sha256sums
+# 固定内置 ttyd / upnp(+miniupnpd) / 中文包；设计要点见各步骤内注释
+#
+# Next v3.0 与 master 的关键差异（已在本工作流中适配）：
+#   - zte-core v2.0 拆分为 7 个域二进制，SoC 公共包由 target.mk DEFAULT_PACKAGES 自动带入，
+#     无需在 .config 手动列 zte-core/zte-client-limits/zte-wan-ports。
+#   - WiFi 由各机型 DEVICE_PACKAGES 自动带出：MT7916 机型用主线 mt76
+#     (kmod-mt7915e + kmod-mt7916-firmware + wpad-openssl + zte-wlan-caldata)，
+#     G7715V5 是 Wi-Fi 7 (ath12k/QCN9274)；因此不再有 with_wifi 手动开关。
+#   - zte-wlan-caldata 通过 PROVIDES:=zte-mtwifi-support 提供 caldata，兼容旧包名。
+#   - g7715v5 仅出 initramfs（IMAGES 为空），无 sysupgrade 包，Release 里已注明。
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: '目标机型（Target Profile）'
+        required: true
+        default: star_sg350h
+        type: choice
+        options:
+          # PON ONU / 路由器（pon-onus.mk / routers.mk）
+          - star_sg350h
+          - zte_f7005mv3
+          - zte_g7615
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+          # 社区机型（boards/community/）
+          - cmdc_hx5-9salite
+          - zte_f7005tv3
+          - zte_f7015tv3
+          - zte_f7015uv3b
+          - zte_f7615uv3b        # MT7916 Wi-Fi 6
+          - zte_g7615av5         # MT7916 Wi-Fi 6
+          - zte_g7615v2          # MT7916 Wi-Fi 6
+          - zte_g7715v5          # Wi-Fi 7 (ath12k)，仅 initramfs
+          - skyworth_sk-d840n
+          - skyworth_sk-d849n-cu
+      with_initramfs:
+        description: '同时生成 initramfs.itb（救砖/内存启动试用，会多约 8~10 分钟）'
+        required: false
+        type: boolean
+        default: false
+      with_iptv:
+        description: '选装 ZTE IPTV 管理（luci-app-zte-iptv）'
+        required: false
+        type: boolean
+        default: false
+      with_prism:
+        description: '选装 Prism 透明代理控制器（luci-app-prism）'
+        required: false
+        type: boolean
+        default: false
+      with_flowproxy:
+        description: '选装 FlowProxy 流量分流（luci-app-flowproxy）'
+        required: false
+        type: boolean
+        default: false
+      with_dae:
+        description: '选装 dae eBPF 透明代理（dae + geoip/geosite）'
+        required: false
+        type: boolean
+        default: false
+      with_rtp2httpd:
+        description: '选装 rtp2httpd IPTV 组播转单播（stackia 新版 LuCI 页面，含「打开播放器页面」按钮）'
+        required: false
+        type: boolean
+        default: false
+      with_vantage:
+        description: '选装 Vantage 主题 + 仪表盘（luci-theme-vantage + luci-app-vantage）'
+        required: false
+        type: boolean
+        default: false
+      with_vantage_extras:
+        description: '选装 Vantage 附加页（traffic 流量 / aps 接入点 / tailscale 组网）'
+        required: false
+        type: boolean
+        default: false
+      with_ghboost:
+        description: '选装 ghboost GitHub 访问优化'
+        required: false
+        type: boolean
+        default: false
+      with_lumen:
+        description: '选装 Lumen 边缘网关（luci-app-lumen：DDNS/证书/反代/端口转发）'
+        required: false
+        type: boolean
+        default: false
+      with_fwupdate:
+        description: '选装固件更新前端（luci-app-fwupdate）'
+        required: false
+        type: boolean
+        default: false
+      with_theme_aerowrt:
+        description: '选装 AeroWrt 主题（luci-theme-aerowrt）'
+        required: false
+        type: boolean
+        default: false
+      with_lxc:
+        description: '选装 LXC 容器（luci-app-lxc，占用较大）'
+        required: false
+        type: boolean
+        default: false
+      extra_packages:
+        description: '其他额外软件包（空格分隔，例如：luci-app-openclash aria2）'
+        required: false
+        default: ''
+  # 想要定时自动出固件，取消下面注释（每周一 02:00 北京时间）
+  # schedule:
+  #   - cron: '0 18 * * 0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  DEVICE: ${{ github.event.inputs.device || 'star_sg350h' }}
+  WITH_INITRAMFS: ${{ github.event.inputs.with_initramfs || 'false' }}
+  WITH_IPTV: ${{ github.event.inputs.with_iptv || 'false' }}
+  WITH_PRISM: ${{ github.event.inputs.with_prism || 'false' }}
+  WITH_FLOWPROXY: ${{ github.event.inputs.with_flowproxy || 'false' }}
+  WITH_DAE: ${{ github.event.inputs.with_dae || 'false' }}
+  WITH_RTP2HTTPD: ${{ github.event.inputs.with_rtp2httpd || 'false' }}
+  WITH_VANTAGE: ${{ github.event.inputs.with_vantage || 'false' }}
+  WITH_VANTAGE_EXTRAS: ${{ github.event.inputs.with_vantage_extras || 'false' }}
+  WITH_GHBOOST: ${{ github.event.inputs.with_ghboost || 'false' }}
+  WITH_LUMEN: ${{ github.event.inputs.with_lumen || 'false' }}
+  WITH_FWUPDATE: ${{ github.event.inputs.with_fwupdate || 'false' }}
+  WITH_THEME_AEROWRT: ${{ github.event.inputs.with_theme_aerowrt || 'false' }}
+  WITH_LXC: ${{ github.event.inputs.with_lxc || 'false' }}
+  EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages || '' }}
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 3G
+  CCACHE_COMPRESS: true
+  CCACHE_COMPILERCHECK: content
+  OUT_DIR: bin/targets/zte/zx279133
+
+jobs:
+  build:
+    name: Build & Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # 跟进上游 fxfall/ZWRT 主线：源码编译基于 fork 的 next 分支
+          # （该分支由 fork 的 master 建立，含本地插件/工作流，再并入上游 next 的改动）
+          ref: next
+          fetch-depth: 1
+
+      - name: Resolve build date
+        id: date
+        run: |
+          echo "date=$(date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          echo "display=$(date +'%Y.%m.%d')" >> "$GITHUB_OUTPUT"
+          echo "stamp=$(date +%Y%m%d-%H%M%S)" >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules
+          sudo apt-get clean
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev libelf-dev \
+            python3 python3-dev python3-setuptools rsync swig unzip \
+            zlib1g-dev file wget bc cpio ccache pkg-config xz-utils zstd \
+            patch perl bzip2
+
+      - name: Setup git auth for GitHub
+        # 匿名 git clone 走共享 runner IP，很容易撞 "403: rate limit exceeded"；
+        # 源码回退（如 lucihttp 无镜像 tarball 时改走 git）需要认证才稳。
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/".insteadOf "https://github.com/"
+          git config --global advice.detachedHead false
+          export GIT_TERMINAL_PROMPT=0
+
+      - name: Restore ccache
+        # 缓存只是加速手段，恢复/解包失败不应让整次构建失败
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          # v2 前缀；key 带源码 hash 保证配置变了不复用旧缓存，
+          # restore-keys 先按同源码 hash、再按同机型回退，提升命中率。
+          key: ccache-v2-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**', 'package/zte/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-v2-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**', 'package/zte/**') }}-
+            ccache-v2-${{ env.DEVICE }}-
+
+      - name: Restore toolchain and host tools
+        # 省掉每次重建 toolchain + host 工具（约 20~25 分钟），这是历史上最长的一段。
+        # 换 feeds 后可能部分失效，make 会自动增量补齐；缓存失败不影响构建。
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            build_dir/host
+            build_dir/toolchain-*
+          key: toolchain-v1-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**', 'package/zte/**') }}
+          restore-keys: |
+            toolchain-v1-${{ env.DEVICE }}-
+
+      - name: Update and install feeds
+        run: |
+          set -e
+          # rtp2httpd 必须放在 feeds.conf 第一行：scripts/feeds install -a 对同名包
+          # 「先到先得」，luci / packages feed 各自也带 luci-app-rtp2httpd / rtp2httpd，
+          # 置顶后这两个包会天然归属 stackia feed，即带「打开播放器页面」按钮的新版页面。
+          if [ "${WITH_RTP2HTTPD}" = "true" ]; then
+            grep -q 'src-git rtp2httpd' feeds.conf.default 2>/dev/null || \
+              sed -i '1i src-git rtp2httpd https://github.com/stackia/rtp2httpd.git' feeds.conf.default
+          fi
+          if [ "${WITH_VANTAGE}" = "true" ] || [ "${WITH_VANTAGE_EXTRAS}" = "true" ]; then
+            grep -q 'src-git vantage' feeds.conf.default 2>/dev/null || \
+              echo 'src-git vantage https://github.com/anothaDev/luci-theme-vantage.git' >> feeds.conf.default
+          fi
+          if [ "${WITH_GHBOOST}" = "true" ]; then
+            grep -q 'src-git ghboost' feeds.conf.default 2>/dev/null || \
+              echo 'src-git ghboost https://github.com/wzdddyy/luci-app-ghboost.git' >> feeds.conf.default
+          fi
+          cat feeds.conf.default
+          # 上游偶尔会改写自己的分支历史，feeds.conf.default 里的 ^sha pin 随之失效，
+          # git 会报 "upload-pack: not our ref <sha>"，整步以 1 退出、编译根本到不了。
+          # 先按原 pin 拉；失败则去掉 ^sha 跟随分支重试。
+          if ! ./scripts/feeds update -a; then
+            echo "::warning::feeds update 失败，疑似上游 pin 失效，去掉 ^sha 后重试"
+            sed -i -E 's#^(src-git \S+ https?://\S+\.git)\^[0-9a-f]+#\1#' feeds.conf.default
+            cat feeds.conf.default
+            ./scripts/feeds update -a
+          fi
+          # install -a 建立全部 feed 包的软链（luci-app-ttyd / upnp / vantage 等才可见）。
+          # rtp2httpd feed 已在第一行，同名包先到先得归 stackia，无需 uninstall/-p 抢占。
+          # stackia 的 Makefile 直接用 feed 源码编译（无 tarball/hash），无需版本注入。
+          ./scripts/feeds install -a
+
+          if [ "${WITH_RTP2HTTPD}" = "true" ]; then
+            for p in rtp2httpd luci-app-rtp2httpd; do
+              link="$(readlink -f "package/feeds/rtp2httpd/$p" 2>/dev/null || true)"
+              if [ -n "${link}" ]; then
+                echo "  [ok] $p 来源：${link}"
+              else
+                echo "::error::$p 未从 rtp2httpd feed 安装，检查 feeds.conf 首行是否为 stackia 源"
+                exit 1
+              fi
+            done
+          fi
+
+          echo "--- 新增 feed 的包清单 ---"
+          for d in package/feeds/rtp2httpd package/feeds/vantage package/feeds/ghboost; do
+            if [ -d "$d" ]; then
+              echo "[$d]"
+              ls "$d"
+            fi
+          done
+          exit 0
+
+      - name: Generate .config
+        env:
+          BUILD_DATE: ${{ steps.date.outputs.date }}
+        run: |
+          # defconfig 失败立即中断，避免核对基于未解析的 .config 误报 ✓
+          set -e -o pipefail
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          EOF
+          if [ "${WITH_INITRAMFS}" != "false" ]; then
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y" >> .config
+          fi
+
+          # add_pkg 无条件写入（无效符号 Kconfig 自动忽略）；want 另登记 WANTED 供核对。
+          add_pkg() { echo "CONFIG_PACKAGE_$1=y" >> .config; }
+          WANTED=""
+          want() { add_pkg "$1"; WANTED="${WANTED} $1"; }
+
+          # ===== WiFi（Next v3.0：由机型 DEVICE_PACKAGES 自动带出）=====
+          # next 分支里带无线机型的 kmod-mt7915e / kmod-mt7916-firmware /
+          # wpad-openssl / zte-wlan-caldata 已写进各自 boards/community/*.mk 的
+          # DEVICE_PACKAGES，make defconfig 时自动生效，无需在此手动 want。
+          # g7715v5 为 Wi-Fi 7（ath12k + qcn9274 固件），同样由 DEVICE_PACKAGES 带入。
+          case "${DEVICE}" in
+            zte_g7615v2|zte_f7615uv3b|zte_g7615av5)
+              echo "--- WiFi：MT7916 Wi-Fi 6，驱动由机型 profile 自动带入（mt76 + caldata + wpad-openssl）---" ;;
+            zte_g7715v5)
+              echo "--- WiFi：Wi-Fi 7 (ath12k/QCN9274)，驱动由机型 profile 自动带入 ---" ;;
+          esac
+
+          echo "--- 固定内置插件 ---"
+          # miniupnpd 是虚拟包（真实包为 -nftables / -iptables），由 luci-app-upnp 的 +miniupnpd 带出；
+          # 写入无害，核对时按别名匹配真实包（见下方）。
+          want miniupnpd
+          want luci-app-ttyd
+          want luci-app-upnp
+          # 中文语言包：缺失只影响界面语言、不影响主功能，故不列入 WANTED 核对
+          add_pkg luci-i18n-ttyd-zh-cn
+          add_pkg luci-i18n-upnp-zh-cn
+
+          # 选装：rtp2httpd（IPTV 组播转单播）
+          if [ "${WITH_RTP2HTTPD}" = "true" ]; then
+            echo "--- 选装 rtp2httpd ---"
+            want luci-app-rtp2httpd          # 其 LUCI_DEPENDS 含 +rtp2httpd，Kconfig 自动带出主程序
+            add_pkg luci-i18n-rtp2httpd-zh-cn
+          fi
+
+          # 选装：Vantage 主题 + 仪表盘
+          if [ "${WITH_VANTAGE}" = "true" ]; then
+            echo "--- 选装 Vantage 主题 + 仪表盘 ---"
+            want luci-theme-vantage
+            add_pkg luci-i18n-vantage-theme-zh-cn
+            want luci-app-vantage
+            # rpcd/ucode 子包无独立目录，显式按符号写入兜底（Kconfig 通常会自动 select）。
+            for dep in rpcd rpcd-mod-iwinfo rpcd-mod-ucode ucode-mod-uci ucode-mod-ubus ucode-mod-fs ucode-mod-rtnl ucode-mod-nl80211; do
+              add_pkg "$dep"
+            done
+          fi
+
+          # 选装：Vantage 附加页（traffic / aps / tailscale）
+          if [ "${WITH_VANTAGE_EXTRAS}" = "true" ]; then
+            echo "--- 选装 Vantage 附加页 ---"
+            # 三个附加页都依赖主程序 luci-app-vantage，未勾主题时也要带上，否则装不进去
+            add_pkg luci-app-vantage
+            want luci-app-vantage-traffic
+            want luci-app-vantage-aps
+            want luci-app-vantage-tailscale
+          fi
+
+          # 选装：ghboost（GitHub 访问优化）
+          if [ "${WITH_GHBOOST}" = "true" ]; then
+            echo "--- 选装 ghboost ---"
+            # luci-app-ghboost 的打包依赖里没有 +ghboost，必须显式选中主程序包，
+            # 否则装 ipk 时会报「缺少 ghboost_aarch64_cortex-a53」
+            want ghboost
+            want luci-app-ghboost
+          fi
+
+          # 仓库内置可选插件
+          if [ "${WITH_IPTV}" = "true" ]; then
+            want luci-app-zte-iptv
+            add_pkg luci-i18n-zte-iptv-zh-cn
+          fi
+          if [ "${WITH_PRISM}" = "true" ]; then
+            want luci-app-prism
+          fi
+          if [ "${WITH_FLOWPROXY}" = "true" ]; then
+            want luci-app-flowproxy
+            add_pkg luci-i18n-flowproxy-zh-cn
+          fi
+          if [ "${WITH_DAE}" = "true" ]; then
+            want dae
+            want dae-geoip
+            want dae-geosite
+          fi
+
+          # 仓库新增可选插件（均为 DEFAULT:=n，需显式勾选）
+          if [ "${WITH_LUMEN}" = "true" ]; then
+            echo "--- 选装 lumen ---"
+            want luci-app-lumen
+          fi
+          if [ "${WITH_FWUPDATE}" = "true" ]; then
+            echo "--- 选装 fwupdate ---"
+            want luci-app-fwupdate
+          fi
+          if [ "${WITH_THEME_AEROWRT}" = "true" ]; then
+            echo "--- 选装 AeroWrt 主题 ---"
+            want luci-theme-aerowrt
+          fi
+          if [ "${WITH_LXC}" = "true" ]; then
+            echo "--- 选装 LXC ---"
+            want luci-app-lxc
+          fi
+
+          # 其他自定义软件包
+          for pkg in ${EXTRA_PACKAGES}; do
+            want "${pkg}"
+          done
+
+          make defconfig
+          grep -q "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::机型 ${DEVICE} 未生效，请检查 Config.in / image 定义"; exit 1; }
+
+          # 以 defconfig 结果核对：写进 .config 的才算编入；虚拟包（如 miniupnpd）按真实变体匹配。
+          pkg_selected() {
+            local name="$1" real
+            case "$name" in
+              miniupnpd) real="miniupnpd-nftables miniupnpd-iptables" ;;
+              *)         real="$name" ;;
+            esac
+            # -F 固定字符串匹配：包名里的 '.' / '+' 等正则元字符不会被误解释
+            for r in ${real}; do
+              grep -Fxq "CONFIG_PACKAGE_${r}=y" .config && return 0
+            done
+            return 1
+          }
+          SKIPPED=""
+          echo "--- 插件实际编入情况 ---"
+          for p in ${WANTED}; do
+            if pkg_selected "$p"; then
+              echo "  ✓ $p"
+            else
+              SKIPPED="${SKIPPED} $p"
+              echo "  ✗ $p（包不存在或依赖不全，未编入）"
+            fi
+          done
+
+          # 版本号须在 defconfig 之后追加（否则会被 Kconfig 丢弃）。
+          printf 'CONFIG_VERSION_NUMBER="25.12-next-%s"\n' "${BUILD_DATE}" >> .config
+          grep -q '^CONFIG_VERSION_NUMBER="25.12-next-'"${BUILD_DATE}"'"' .config \
+            || { echo "::error::版本号写入 .config 失败"; exit 1; }
+          echo "--- 固件版本号 ---"
+          grep '^CONFIG_VERSION_NUMBER=' .config
+          echo "--- 目标平台 ---"
+          grep -E 'CONFIG_TARGET_(BOARD|ARCH_PACKAGES|SUBTARGET|zte_zx279133_DEVICE)' .config
+
+          # 记录被跳过的包，Summary 和 Release 说明里会提示（没有跳过就不留文件）
+          rm -f "${GITHUB_WORKSPACE}/skipped-packages.txt"
+          if [ -n "${SKIPPED}" ]; then
+            printf '%s\n' ${SKIPPED} > "${GITHUB_WORKSPACE}/skipped-packages.txt"
+            {
+              echo "### 未编入的插件"
+              for p in ${SKIPPED}; do echo "- \`${p}\`（当前 feeds 中不存在或缺少依赖）"; done
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Restore download cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: dl
+          # v2 键：旧缓存里混进过与 MIRROR_HASH 不符的同名 tarball，不复用。
+          key: dl-v2-${{ env.DEVICE }}-${{ hashFiles('feeds.conf.default', 'package/zte/**') }}
+          restore-keys: |
+            dl-v2-${{ env.DEVICE }}-
+
+      - name: Clean broken downloads
+        # 只清掉 0 字节/半截文件；完整文件交给 make download 校验，哈希不符它会自行重下，
+        # 镜像缺包时回退 git 已有 GITHUB_TOKEN 认证，不会再撞 403。
+        run: |
+          mkdir -p dl
+          find dl -type f -size -1k -delete 2>/dev/null || true
+          ls dl 2>/dev/null | wc -l || true
+
+      - name: Download source packages
+        run: |
+          set -o pipefail
+          make download -j8 2>&1 | tail -n 50 || {
+            echo "::warning::并行下载失败，单线程重试"
+            find dl -type f -size -1k -delete 2>/dev/null || true
+            make download -j1 V=s 2>&1 | tail -n 80
+          }
+
+      - name: Build firmware
+        run: |
+          set -e -o pipefail
+          make -j"$(( $(nproc) + 1 ))" 2>&1 | tee build.log || {
+            echo "::warning::并行编译失败，改用单线程 V=s 重试（增量编译，只重编失败部分）"
+            make -j1 V=s 2>&1 | tee -a build.log
+          }
+
+      - name: Verify rtp2httpd web UI
+        # feed 置顶已保证用 stackia 新版；这里再做成品级校验，确认播放按钮确实进了固件
+        if: env.WITH_RTP2HTTPD == 'true'
+        run: |
+          JS=$(find build_dir -maxdepth 12 \
+               -path "*/root-*/www/luci-static/resources/view/rtp2httpd.js" 2>/dev/null | head -n 1)
+          if [ -z "${JS}" ]; then
+            # 勾选了 rtp2httpd 却在 rootfs 里找不到页面，说明包没编进固件，直接判失败。
+            echo "::error::勾选了 rtp2httpd，但 rootfs 里找不到 rtp2httpd.js，包未编入"
+            exit 1
+          fi
+          SIZE=$(wc -c < "${JS}")
+          if grep -q "Player Page" "${JS}"; then
+            echo "内置页面为 stackia 新版（含 Player Page 按钮 / Player & M3U 页签），${SIZE} 字节"
+          else
+            echo "::error::内置页面是旧版（缺 Player Page 按钮），检查 rtp2httpd feed 是否置顶；当前 ${SIZE} 字节"
+            exit 1
+          fi
+
+      - name: Verify firmware version in rootfs
+        env:
+          BUILD_DATE: ${{ steps.date.outputs.date }}
+        run: |
+          REL=$(find build_dir -maxdepth 8 -path "*/root-*/etc/openwrt_release" 2>/dev/null | head -n 1)
+          if [ -z "${REL}" ]; then
+            echo "::warning::没找到 rootfs 里的 /etc/openwrt_release，跳过版本自检"
+            exit 0
+          fi
+          echo "--- ${REL} ---"
+          cat "${REL}"
+          if grep -q "25.12-next-${BUILD_DATE}" "${REL}"; then
+            echo "版本号已写入：ImmortalWrt 25.12-next-${BUILD_DATE}"
+          else
+            echo "::error::版本号没进固件，仍是默认值（检查 CONFIG_VERSION_NUMBER 是否被丢弃）"
+            exit 1
+          fi
+
+      - name: Prepare release assets
+        env:
+          BUILD_DATE: ${{ steps.date.outputs.date }}
+        run: |
+          set -e
+          REL_DIR="${GITHUB_WORKSPACE}/release"
+          rm -rf "${REL_DIR}"
+          mkdir -p "${REL_DIR}"
+          shopt -s nullglob
+          cd "${OUT_DIR}"
+          # 覆盖 sysupgrade / initramfs(itb、bin、img) / factory / u-boot 等产物
+          for f in *.bin *.itb *.img *.ubi config.buildinfo *.manifest; do
+            [ -e "${f}" ] || continue
+            case "${f}" in
+              config.buildinfo|*.manifest)
+                cp "${f}" "${REL_DIR}/"
+                ;;
+              *)
+                # 在机型名后插入编译日期：...-star_sg350h-20261130-squashfs-sysupgrade.bin
+                n="${f/-${DEVICE}/-${DEVICE}-${BUILD_DATE}}"
+                cp "${f}" "${REL_DIR}/${n}"
+                ;;
+            esac
+          done
+          cd "${REL_DIR}"
+          # 兜底：某些机型（如 g7715v5 IMAGES 为空）可能没有任何镜像产物，
+          # 保证至少有 config.buildinfo 一类文件，避免 sha256sum 空目录和空 Release。
+          if [ -z "$(ls -A)" ]; then
+            echo "::warning::${OUT_DIR} 下没有匹配到任何产物，仅写一份说明文件"
+            echo "机型 ${DEVICE} 本次未产出镜像（next profile 的 IMAGES/ARTIFACTS 可能为空）" > "README.txt"
+          fi
+          ls -lh
+          sha256sum * > sha256sums
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ env.DEVICE }}-${{ steps.date.outputs.date }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        run: tail -n 5000 build.log > build-tail.log 2>/dev/null || true
+
+      - name: Upload build log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ env.DEVICE }}-${{ steps.date.outputs.date }}
+          path: build-tail.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAMP: ${{ steps.date.outputs.stamp }}
+          DATE_DISPLAY: ${{ steps.date.outputs.display }}
+          BUILD_DATE: ${{ steps.date.outputs.date }}
+        run: |
+          set -e
+          cd "${GITHUB_WORKSPACE}/release"
+
+          # 从 manifest 提取实际打进固件的软件包清单
+          MANIFEST_FILE="$(ls *.manifest 2>/dev/null | head -n 1 || true)"
+          if [ -n "${MANIFEST_FILE}" ]; then
+            # manifest 每行 "包名 - 版本"，按空白取第一列才是纯包名（cut -d',' 会取不到）。
+            awk -F'[ \t]' 'NF && $1 != "" {print $1}' "${MANIFEST_FILE}" \
+              | sort -u > "${GITHUB_WORKSPACE}/packages.txt"
+            PKG_TOTAL="$(wc -l < "${GITHUB_WORKSPACE}/packages.txt" | tr -d ' ')"
+            PKG_LUCI="$(grep -E '^luci-app-' "${GITHUB_WORKSPACE}/packages.txt" | sed 's/^/- /' || true)"
+            PKG_LUCI_COUNT="$(grep -cE '^luci-app-' "${GITHUB_WORKSPACE}/packages.txt" || true)"
+          else
+            PKG_TOTAL=0
+            PKG_LUCI=""
+            PKG_LUCI_COUNT=0
+          fi
+
+          case "${DEVICE}" in
+            star_sg350h|zte_f7005mv3|zte_g7615|zte_zxslc-sr1010|zte_zxslc-sr1010-max|cmdc_hx5-9salite|zte_f7005tv3|zte_f7015tv3|zte_f7015uv3b|skyworth_sk-d840n|skyworth_sk-d849n-cu) WIFI_NOTE="本机型无无线模块，无 WiFi SSID / 密码" ;;
+            zte_g7615v2|zte_f7615uv3b|zte_g7615av5) WIFI_NOTE="MT7916 Wi-Fi 6（Next 主线 mt76 驱动，已随机型 profile 编入）：首次开机在 LuCI「网络 → 无线」设置 SSID / 密码" ;;
+            zte_g7715v5) WIFI_NOTE="Wi-Fi 7（ath12k / QCN9274，已随机型 profile 编入）；本机型当前仅出 initramfs 镜像" ;;
+            *)           WIFI_NOTE="WiFi 以机型与实际配置为准（首次开机可在 LuCI 中设置）" ;;
+          esac
+
+          NOTES="${GITHUB_WORKSPACE}/release-notes.md"
+          cat > "${NOTES}" <<EOF
+          ## 固件信息
+
+          | 项目 | 内容 |
+          | --- | --- |
+          | 机型 | \`${DEVICE}\` |
+          | 固件版本 | \`ImmortalWrt 25.12-next-${BUILD_DATE}\`（Next v3.0 分支，LuCI 系统信息里显示的就是这个版本号） |
+          | 编译日期 | ${DATE_DISPLAY} |
+          | 代码提交 | \`${GITHUB_SHA}\` |
+          | 构建记录 | [Actions run #${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |
+
+          ## 默认登录信息
+
+          | 项目 | 默认值 |
+          | --- | --- |
+          | 管理地址 | <http://192.168.1.1> （LAN 口直连电脑访问 LuCI） |
+          | 用户名 | \`root\` |
+          | 登录密码 | **空密码**（首次登录 LuCI 会要求设置新密码，请务必设置） |
+          | WiFi | ${WIFI_NOTE} |
+
+          > 若已改为光猫桥接模式或上级路由分配地址，实际管理 IP 以设备 DHCP 获取结果为准（可在上级路由 DHCP 列表中查）。
+
+          ## 刷机说明
+
+          - \`*-squashfs-sysupgrade.bin\`：常规刷机包（LuCI 系统升级 / sysupgrade）
+          - \`*-initramfs.itb\`：内存启动镜像（不写闪存，用于验证/救砖调试）
+          - \`*-initramfs-factory.bin\`：工厂/救砖包
+          - 下载后请先核对 \`sha256sums\`，避免文件损坏
+          EOF
+
+          # 附加插件说明以 manifest 真实包名为准；has_pkg 对虚拟包 miniupnpd 做别名映射。
+          has_pkg() {
+            local name="$1" real
+            case "$name" in
+              miniupnpd) real="miniupnpd-nftables miniupnpd-iptables" ;;
+              *)         real="$name" ;;
+            esac
+            for r in ${real}; do
+              grep -qx "$r" "${GITHUB_WORKSPACE}/packages.txt" 2>/dev/null && return 0
+            done
+            return 1
+          }
+          EXTRA_NOTE="${GITHUB_WORKSPACE}/extra-plugins.md"
+          : > "${EXTRA_NOTE}"
+
+          {
+            if has_pkg luci-app-ttyd; then
+              echo "- **ttyd**（固定内置）：Web 终端，LuCI「服务 → 终端」，默认端口 7681"
+            fi
+            if has_pkg miniupnpd && has_pkg luci-app-upnp; then
+              echo "- **UPnP**（固定内置，miniupnpd + luci-app-upnp）：服务默认未启动，需在 LuCI「服务 → UPnP」手动开启"
+              echo "  > 注意：UPnP 会让内网设备自动向路由器申请端口映射，安全敏感环境建议不开或只对指定客户端开放"
+            fi
+            if has_pkg rtp2httpd && has_pkg luci-app-rtp2httpd; then
+              echo "- **rtp2httpd**（选装）：IPTV 组播转单播，LuCI「服务 → rtp2httpd」；页面含「播放器 & M3U」页签与「打开播放器页面」入口"
+            fi
+            if has_pkg ghboost && has_pkg luci-app-ghboost; then
+              echo "- **ghboost**（选装）：GitHub 访问优化，LuCI「服务 → 黑猫加速」查看各域名 IP/延迟、启停与日志"
+            fi
+            if has_pkg luci-theme-vantage; then
+              echo "- **Vantage 主题**（选装）：可在 LuCI「系统 → 语言和界面」把主题切成 Vantage"
+            fi
+            if has_pkg luci-app-vantage; then
+              echo "- **Vantage 仪表盘**（选装）：LuCI 首页概览（设备/上联/端口/站点状态）"
+            fi
+            if has_pkg luci-app-vantage-traffic; then
+              echo "- **Vantage 流量页**（选装附加页）：Vantage 主题内实时流量 / 上下行统计视图"
+            fi
+            if has_pkg luci-app-vantage-aps; then
+              echo "- **Vantage 接入点页**（选装附加页）：客户端 / 接入点概览（本机无无线，只显示有线客户端）"
+            fi
+            if has_pkg luci-app-vantage-tailscale; then
+              echo "- **Vantage Tailscale 页**（选装附加页）：Tailscale 状态与控制入口，需自行登录组网"
+            fi
+            if has_pkg luci-app-lumen; then
+              echo "- **Lumen 边缘网关**（选装）：LuCI「服务 → Lumen」，内置 DDNS / ACME 证书 / 反向代理 / 端口转发，复用系统 OpenSSL 与 nftables，不加额外端口"
+            fi
+            if has_pkg luci-app-fwupdate; then
+              echo "- **fwupdate**（选装）：固件更新前端，可在 LuCI 内检查并升级固件"
+            fi
+            if has_pkg luci-theme-aerowrt; then
+              echo "- **AeroWrt 主题**（选装）：可在 LuCI「系统 → 语言和界面」切换"
+            fi
+            if has_pkg luci-app-lxc; then
+              echo "- **LXC 容器**（选装）：LuCI「服务 → LXC 容器」，需自备 rootfs 镜像，建议插 U 盘扩展存储"
+            fi
+          } >> "${EXTRA_NOTE}"
+
+          case "${DEVICE}" in
+            zte_g7615v2|zte_f7615uv3b|zte_g7615av5) echo "- **WiFi 驱动**：Next 主线 mt76（kmod-mt7915e + kmod-mt7916-firmware + wpad-openssl + zte-wlan-caldata，随机型 profile 自动编入），开源方案" >> "${EXTRA_NOTE}" ;;
+            zte_g7715v5) echo "- **WiFi 驱动**：Wi-Fi 7（ath12k + ath12k-firmware-qcn9274 + wpad-openssl，随机型 profile 自动编入）" >> "${EXTRA_NOTE}"
+              echo "- **注意**：G7715V5 当前仅提供 initramfs 内存镜像，无 sysupgrade 刷机包" >> "${EXTRA_NOTE}" ;;
+          esac
+
+          if [ -s "${EXTRA_NOTE}" ]; then
+            {
+              echo ""
+              echo "## 本次编入的附加插件"
+              echo ""
+              cat "${EXTRA_NOTE}"
+            } >> "${NOTES}"
+          fi
+
+          SKIPPED_FILE="${GITHUB_WORKSPACE}/skipped-packages.txt"
+          if [ -s "${SKIPPED_FILE}" ]; then
+            {
+              echo ""
+              echo "> ⚠️ 本次因 feeds 缺包/缺依赖而未编入：$(tr '\n' ' ' < "${SKIPPED_FILE}" | sed 's/ *$//')"
+            } >> "${NOTES}"
+          fi
+
+          {
+            echo ""
+            echo "## 预装插件与软件包"
+            echo ""
+            echo "本次固件共 ${PKG_TOTAL} 个软件包，其中 LuCI 插件 ${PKG_LUCI_COUNT} 个："
+            echo ""
+            if [ -n "${PKG_LUCI}" ]; then
+              echo "${PKG_LUCI}"
+            else
+              echo "- （无独立 luci-app 插件）"
+            fi
+            echo ""
+            echo "<details><summary>展开完整软件包清单（${PKG_TOTAL} 个）</summary>"
+            echo ""
+            echo '```'
+            cat "${GITHUB_WORKSPACE}/packages.txt"
+            echo '```'
+            echo ""
+            echo "</details>"
+          } >> "${NOTES}"
+
+          TAG="${DEVICE}-next-${STAMP}"
+          gh release create "${TAG}" --target "${GITHUB_SHA}" \
+            --title "ZWRT Next ${DEVICE} 固件 ${DATE_DISPLAY}" \
+            --notes-file "${NOTES}" \
+            ./*
+
+      - name: Summary
+        run: |
+          echo "### 自动发布结果（Next v3.0 分支）" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 源码分支：next（fork 的 next 分支）" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 机型：${DEVICE}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Release tag：${DEVICE}-next-${{ steps.date.outputs.stamp }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 固件日期后缀：${{ steps.date.outputs.date }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 固定内置：ttyd / upnp" >> "$GITHUB_STEP_SUMMARY"
+          echo "- WiFi：由机型 profile 自动带出（MT7916=mt76 / G7715V5=ath12k Wi-Fi 7），无单独开关" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 选装开关：initramfs=${WITH_INITRAMFS}、iptv=${WITH_IPTV}、rtp2httpd=${WITH_RTP2HTTPD}、vantage=${WITH_VANTAGE}、vantage_extras=${WITH_VANTAGE_EXTRAS}、ghboost=${WITH_GHBOOST}、prism=${WITH_PRISM}、flowproxy=${WITH_FLOWPROXY}、dae=${WITH_DAE}、lumen=${WITH_LUMEN}、fwupdate=${WITH_FWUPDATE}、aerowrt=${WITH_THEME_AEROWRT}、lxc=${WITH_LXC}" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "${EXTRA_PACKAGES}" ]; then
+            echo "- 额外软件包：${EXTRA_PACKAGES}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -s skipped-packages.txt ]; then
+            echo "- 未编入：$(tr '\n' ' ' < skipped-packages.txt)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ls -lh release >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
