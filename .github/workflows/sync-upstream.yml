@@ -123,7 +123,22 @@ jobs:
           git log --no-merges --diff-filter=AR \
             --format='COMMIT %H' --name-only "${UP_SHA}..HEAD" \
             | awk '/^COMMIT /{next} NF{print}' | sort -u > /tmp/local-added-set.txt
-          comm -12 /tmp/local-only.txt /tmp/local-added-set.txt > /tmp/local-protect.txt
+          comm -12 /tmp/local-only.txt /tmp/local-added-set.txt > /tmp/local-protect.raw.txt
+
+          # 只保护 rebase 前 HEAD 里真实存在的路径。
+          # diff-filter=AR 会把「本地某次提交新增、之后又被重命名/删除」的中间态
+          # 文件也列进来（例如网页上传产生 `x (1).yml` 再 Rename 成 `x.yml`）。
+          # 这类文件在 HEAD 里已不存在，rev-parse 会 fatal，必须过滤掉，
+          # 否则 set -e 会在同步前就直接中断（且没推送任何东西）。
+          : > /tmp/local-protect.txt
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if git cat-file -e "HEAD:${f}" 2>/dev/null; then
+              printf '%s\n' "$f" >> /tmp/local-protect.txt
+            else
+              echo "  （跳过已不存在的历史路径：${f}）"
+            fi
+          done < /tmp/local-protect.raw.txt
 
           # 只记录受保护文件的 blob 哈希，rebase 后逐个复核
           : > /tmp/local-only.blob.before
