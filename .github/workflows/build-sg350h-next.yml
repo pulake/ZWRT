@@ -68,7 +68,7 @@ on:
         type: boolean
         default: false
       with_rtp2httpd:
-        description: '选装 rtp2httpd IPTV 组播转单播'
+        description: '选装 rtp2httpd IPTV 组播转单播（stackia 新版 LuCI 页面，含「打开播放器页面」按钮）'
         required: false
         type: boolean
         default: true
@@ -380,26 +380,16 @@ jobs:
             want luci-app-flowproxy
             add_pkg luci-i18n-flowproxy-zh-cn
           fi
-          # 上游 next 新增插件（2026-12-13）
-          # luci-app-zte-mesh 的 LUCI_DEPENDS 含 +zte-meshd，主程序自动带出。
-          # 依赖均为通用库（wifi-scripts/iwinfo/ucode...），无机型硬限制，SG350H 可编入。
+          # 上游 next 新增插件（2026-12-13）：主程序由 LUCI_DEPENDS 自动带出，SG350H 可编入
           if [ "${WITH_MESH}" = "true" ]; then
             echo "--- 选装 统一 Wi-Fi Mesh（v2.2.0）---"
             want luci-app-zte-mesh
-            # ucode 运行依赖显式兜底（Kconfig 通常随 zte-meshd 自动 select）
-            for dep in rpcd-mod-ucode ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop wifi-scripts iwinfo; do
-              add_pkg "$dep"
-            done
+            want zte-meshd
           fi
-          # luci-app-zte-fttr 的 LUCI_DEPENDS 含 +zte-fttrd；后者依赖 kmod-zte-zx279201。
-          # kmod-zte-zx279201 是 ZX279133 的 SSP/SPI 伴随桥驱动（@TARGET_zte @GPIO_SUPPORT），
-          # 并非 g7615av5 专属，SG350H 同芯片可编入。
           if [ "${WITH_FTTR}" = "true" ]; then
             echo "--- 选装 FTTR 光链路（1.0.0-r6）---"
             want luci-app-zte-fttr
-            for dep in zte-fttrd kmod-zte-zx279201 kmod-i2c-gpio rpcd-mod-ucode; do
-              add_pkg "$dep"
-            done
+            want zte-fttrd
           fi
           if [ "${WITH_DAE}" = "true" ]; then
             want dae
