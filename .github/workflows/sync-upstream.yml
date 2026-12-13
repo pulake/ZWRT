@@ -2,7 +2,7 @@ name: Sync Upstream (next)
 
 # 把上游 fxfall/ZWRT 的 next rebase 进 fork 的 next，保持线性历史。
 # 只推 origin；本地新增文件推前按 blob 校验，冲突即中止。
-# 上游会改 .github/workflows/*.yml，需 workflows: write，否则 push 被拒。
+# GITHUB_TOKEN 无法推送 .github/workflows/ 下的改动，须用带 workflow scope 的 PAT。
 
 on:
   schedule:
@@ -15,8 +15,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-  workflows: write          # 关键：允许推送上游带入的 workflow 文件改动
+  contents: write           # workflows 不是合法键；workflow 文件改动只能靠 PAT 推送
 
 concurrency:
   group: sync-upstream
@@ -40,12 +39,15 @@ jobs:
 
       - name: Sync
         env:
-          # 有 PAT 用 PAT，否则用 GITHUB_TOKEN（依赖上面的 workflows: write）
-          TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
-          TOKEN_SOURCE: ${{ secrets.SYNC_TOKEN && 'PAT (SYNC_TOKEN)' || 'GITHUB_TOKEN' }}
+          # GitHub 禁止 GITHUB_TOKEN 推送 workflow 文件改动，必须用带 workflow scope 的 PAT
+          TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           set -euo pipefail
-          echo "推送凭据: ${TOKEN_SOURCE}"
+          if [ -z "${TOKEN}" ]; then
+            echo "::error::缺少 secrets.SYNC_TOKEN（需带 repo + workflow scope 的 PAT），见文件顶部说明"
+            exit 1
+          fi
+          echo "推送凭据: PAT (SYNC_TOKEN)"
 
           git config user.name  'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
