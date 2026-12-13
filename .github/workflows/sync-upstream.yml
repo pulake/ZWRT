@@ -2,7 +2,8 @@ name: Sync Upstream (next)
 
 # 把上游 fxfall/ZWRT 的 next rebase 进 fork 的 next，保持线性历史。
 # 只推 origin；本地新增文件推前按 blob 校验，冲突即中止。
-# GITHUB_TOKEN 无法推送 .github/workflows/ 下的改动，须用带 workflow scope 的 PAT。
+# GITHUB_TOKEN 不能改 workflow 文件：无 PAT 时把 .github/workflows/ 还原成
+# fork 同步前版本（跳过上游对该目录的改动）；配了 SYNC_TOKEN 则完整同步。
 
 on:
   schedule:
@@ -15,7 +16,7 @@ on:
         default: false
 
 permissions:
-  contents: write           # workflows 不是合法键；workflow 文件改动只能靠 PAT 推送
+  contents: write
 
 concurrency:
   group: sync-upstream
@@ -39,15 +40,16 @@ jobs:
 
       - name: Sync
         env:
-          # GitHub 禁止 GITHUB_TOKEN 推送 workflow 文件改动，必须用带 workflow scope 的 PAT
-          TOKEN: ${{ secrets.SYNC_TOKEN }}
+          # 有 PAT 则完整同步（含 workflow）；否则用 GITHUB_TOKEN 跳过 workflow 改动
+          TOKEN: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_PAT: ${{ secrets.SYNC_TOKEN && 'true' || 'false' }}
         run: |
           set -euo pipefail
-          if [ -z "${TOKEN}" ]; then
-            echo "::error::缺少 secrets.SYNC_TOKEN（需带 repo + workflow scope 的 PAT），见文件顶部说明"
-            exit 1
+          if [ "$HAS_PAT" = "true" ]; then
+            echo "凭据: PAT，完整同步（含 workflow 文件）"
+          else
+            echo "凭据: GITHUB_TOKEN，将跳过 .github/workflows/ 改动"
           fi
-          echo "推送凭据: PAT (SYNC_TOKEN)"
 
           git config user.name  'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -72,6 +74,7 @@ jobs:
             exit 0
           fi
 
+          BEFORE_HEAD="$(git rev-parse HEAD)"
           BEFORE="$(git rev-list --no-merges --count "$UP..HEAD")"
 
           # 保护集：本地独有 ∩ 本地新增/重命名(A/R) ∩ HEAD 中仍存在
@@ -121,6 +124,25 @@ jobs:
             exit 1
           fi
 
+          # 无 PAT：把 workflow 目录还原成同步前的 fork 版本，让本次 push
+          # 对 .github/workflows/ 没有任何 create/update，绕过 GitHub 拦截
+          WF_NOTE="完整同步"
+          if [ "$HAS_PAT" != "true" ]; then
+            WF_BEFORE="$(git rev-parse "$BEFORE_HEAD:.github/workflows" 2>/dev/null || echo none)"
+            WF_NOW="$(git rev-parse "HEAD:.github/workflows" 2>/dev/null || echo none)"
+            if [ "$WF_BEFORE" != "$WF_NOW" ]; then
+              git rm -r --cached --quiet .github/workflows 2>/dev/null || true
+              rm -rf .github/workflows
+              git checkout "$BEFORE_HEAD" -- .github/workflows 2>/dev/null || true
+              git add -A .github/workflows
+              if ! git diff --cached --quiet; then
+                git commit --amend --no-edit >/dev/null
+              fi
+              echo "已跳过上游对 .github/workflows/ 的改动（还原为 fork 版本）"
+            fi
+            WF_NOTE="跳过 workflow 目录改动"
+          fi
+
           # 推送：快进直推，改写历史则带 lease 强推
           OLD="$(git ls-remote origin "refs/heads/${BRANCH}" | cut -f1)"
           if [ "$DRY_RUN" = "true" ]; then
@@ -145,6 +167,7 @@ jobs:
             echo "| 同步后 | \`${NEW:0:9}\` |"
             echo "| 本地提交 | ${BEFORE} 个 |"
             echo "| 保护文件 | $(wc -l < /tmp/blobs) 个，全部原样保留 |"
+            echo "| workflow 文件 | ${WF_NOTE} |"
             echo ""
             echo "并入的上游提交："
             git log --no-merges --format='- `%h` %s' "${OLD:-$UP}..$UP" | head -20
