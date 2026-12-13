@@ -1,13 +1,15 @@
 name: Build ZWRT Next Firmware
 
-# ZWRT Next v3.0 固件编译 + 自动发布（源码 fxfall/ZWRT 的 next 分支）
+# ZWRT v4.0 / ZFP V4.0 固件编译 + 自动发布（源码 fxfall/ZWRT 的 next 分支）
+# 底层 ImmortalWrt 25.12-SNAPSHOT，ZWRT 品牌版本 v4.0（三层全栈硬件加速 + 双 SoC 微码平权）
 # 默认机型 star_sg350h，输出 bin/targets/zte/zx279133；选装开关见 workflow_dispatch inputs
 # 成功自动建 Release：tag=<机型>-next-<时间戳>，固件名插编译日期，重建 sha256sums
 # 固定内置 ttyd / upnp(+miniupnpd) / 中文包；设计要点见各步骤内注释
 #
-# Next v3.0 与 master 的关键差异（已在本工作流中适配）：
-#   - zte-core v2.0 拆分为 7 个域二进制，SoC 公共包由 target.mk DEFAULT_PACKAGES 自动带入，
-#     无需在 .config 手动列 zte-core/zte-client-limits/zte-wan-ports。
+# Next v4.0 与 master 的关键差异（已在本工作流中适配）：
+#   - ZFP V4.0 三层加速（nf_flow_table -> fnoffload.ko -> npu.ko）与 zte-core 7 包域解耦
+#     用户态：SoC 公共包由 target.mk DEFAULT_PACKAGES 自动带入（含 kmod-zte-fnoffload、
+#     zte-core/zte-client-limits/zte-wan-ports 等），无需在 .config 手动列。
 #   - WiFi 由各机型 DEVICE_PACKAGES 自动带出：MT7916 机型用主线 mt76
 #     (kmod-mt7915e + kmod-mt7916-firmware + wpad-openssl + zte-wlan-caldata)，
 #     G7715V5 是 Wi-Fi 7 (ath12k/QCN9274)；因此不再有 with_wifi 手动开关。
@@ -49,7 +51,7 @@ on:
         description: '选装 ZTE IPTV 管理（luci-app-zte-iptv）'
         required: false
         type: boolean
-        default: false
+        default: true
       with_prism:
         description: '选装 Prism 透明代理控制器（luci-app-prism）'
         required: false
@@ -66,15 +68,15 @@ on:
         type: boolean
         default: false
       with_rtp2httpd:
-        description: '选装 rtp2httpd IPTV 组播转单播（stackia 新版 LuCI 页面，含「打开播放器页面」按钮）'
+        description: '选装 rtp2httpd IPTV 组播转单播'
         required: false
         type: boolean
-        default: false
+        default: true
       with_vantage:
         description: '选装 Vantage 主题 + 仪表盘（luci-theme-vantage + luci-app-vantage）'
         required: false
         type: boolean
-        default: false
+        default: true
       with_vantage_extras:
         description: '选装 Vantage 附加页（traffic 流量 / aps 接入点 / tailscale 组网）'
         required: false
@@ -84,12 +86,12 @@ on:
         description: '选装 ghboost GitHub 访问优化'
         required: false
         type: boolean
-        default: false
+        default: true
       with_lumen:
         description: '选装 Lumen 边缘网关（luci-app-lumen：DDNS/证书/反代/端口转发）'
         required: false
         type: boolean
-        default: false
+        default: true
       with_fwupdate:
         description: '选装固件更新前端（luci-app-fwupdate）'
         required: false
@@ -102,6 +104,16 @@ on:
         default: false
       with_lxc:
         description: '选装 LXC 容器（luci-app-lxc，占用较大）'
+        required: false
+        type: boolean
+        default: false
+      with_mesh:
+        description: '统一 Wi-Fi Mesh（luci-app-zte-mesh + zte-meshd v2.2.0，全 ZTE 机型可编入，含 SG350H）'
+        required: false
+        type: boolean
+        default: true
+      with_fttr:
+        description: 'FTTR 光链路（luci-app-zte-fttr + zte-fttrd，ZX279133 全系可编入，含 SG350H）'
         required: false
         type: boolean
         default: false
@@ -136,6 +148,8 @@ env:
   WITH_FWUPDATE: ${{ github.event.inputs.with_fwupdate || 'false' }}
   WITH_THEME_AEROWRT: ${{ github.event.inputs.with_theme_aerowrt || 'false' }}
   WITH_LXC: ${{ github.event.inputs.with_lxc || 'false' }}
+  WITH_MESH: ${{ github.event.inputs.with_mesh || 'false' }}
+  WITH_FTTR: ${{ github.event.inputs.with_fttr || 'false' }}
   EXTRA_PACKAGES: ${{ github.event.inputs.extra_packages || '' }}
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 3G
@@ -294,7 +308,7 @@ jobs:
           WANTED=""
           want() { add_pkg "$1"; WANTED="${WANTED} $1"; }
 
-          # ===== WiFi（Next v3.0：由机型 DEVICE_PACKAGES 自动带出）=====
+          # ===== WiFi（ZWRT v4.0：由机型 DEVICE_PACKAGES 自动带出）=====
           # next 分支里带无线机型的 kmod-mt7915e / kmod-mt7916-firmware /
           # wpad-openssl / zte-wlan-caldata 已写进各自 boards/community/*.mk 的
           # DEVICE_PACKAGES，make defconfig 时自动生效，无需在此手动 want。
@@ -366,6 +380,27 @@ jobs:
             want luci-app-flowproxy
             add_pkg luci-i18n-flowproxy-zh-cn
           fi
+          # 上游 next 新增插件（2026-12-13）
+          # luci-app-zte-mesh 的 LUCI_DEPENDS 含 +zte-meshd，主程序自动带出。
+          # 依赖均为通用库（wifi-scripts/iwinfo/ucode...），无机型硬限制，SG350H 可编入。
+          if [ "${WITH_MESH}" = "true" ]; then
+            echo "--- 选装 统一 Wi-Fi Mesh（v2.2.0）---"
+            want luci-app-zte-mesh
+            # ucode 运行依赖显式兜底（Kconfig 通常随 zte-meshd 自动 select）
+            for dep in rpcd-mod-ucode ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop wifi-scripts iwinfo; do
+              add_pkg "$dep"
+            done
+          fi
+          # luci-app-zte-fttr 的 LUCI_DEPENDS 含 +zte-fttrd；后者依赖 kmod-zte-zx279201。
+          # kmod-zte-zx279201 是 ZX279133 的 SSP/SPI 伴随桥驱动（@TARGET_zte @GPIO_SUPPORT），
+          # 并非 g7615av5 专属，SG350H 同芯片可编入。
+          if [ "${WITH_FTTR}" = "true" ]; then
+            echo "--- 选装 FTTR 光链路（1.0.0-r6）---"
+            want luci-app-zte-fttr
+            for dep in zte-fttrd kmod-zte-zx279201 kmod-i2c-gpio rpcd-mod-ucode; do
+              add_pkg "$dep"
+            done
+          fi
           if [ "${WITH_DAE}" = "true" ]; then
             want dae
             want dae-geoip
@@ -424,8 +459,8 @@ jobs:
           done
 
           # 版本号须在 defconfig 之后追加（否则会被 Kconfig 丢弃）。
-          printf 'CONFIG_VERSION_NUMBER="25.12-next-%s"\n' "${BUILD_DATE}" >> .config
-          grep -q '^CONFIG_VERSION_NUMBER="25.12-next-'"${BUILD_DATE}"'"' .config \
+          printf 'CONFIG_VERSION_NUMBER="25.12-v4.0-%s"\n' "${BUILD_DATE}" >> .config
+          grep -q '^CONFIG_VERSION_NUMBER="25.12-v4.0-'"${BUILD_DATE}"'"' .config \
             || { echo "::error::版本号写入 .config 失败"; exit 1; }
           echo "--- 固件版本号 ---"
           grep '^CONFIG_VERSION_NUMBER=' .config
@@ -507,8 +542,8 @@ jobs:
           fi
           echo "--- ${REL} ---"
           cat "${REL}"
-          if grep -q "25.12-next-${BUILD_DATE}" "${REL}"; then
-            echo "版本号已写入：ImmortalWrt 25.12-next-${BUILD_DATE}"
+          if grep -q "25.12-v4.0-${BUILD_DATE}" "${REL}"; then
+            echo "版本号已写入：ImmortalWrt 25.12-v4.0-${BUILD_DATE}（ZWRT v4.0 / ZFP V4.0）"
           else
             echo "::error::版本号没进固件，仍是默认值（检查 CONFIG_VERSION_NUMBER 是否被丢弃）"
             exit 1
@@ -596,7 +631,7 @@ jobs:
 
           case "${DEVICE}" in
             star_sg350h|zte_f7005mv3|zte_g7615|zte_zxslc-sr1010|zte_zxslc-sr1010-max|cmdc_hx5-9salite|zte_f7005tv3|zte_f7015tv3|zte_f7015uv3b|skyworth_sk-d840n|skyworth_sk-d849n-cu) WIFI_NOTE="本机型无无线模块，无 WiFi SSID / 密码" ;;
-            zte_g7615v2|zte_f7615uv3b|zte_g7615av5) WIFI_NOTE="MT7916 Wi-Fi 6（Next 主线 mt76 驱动，已随机型 profile 编入）：首次开机在 LuCI「网络 → 无线」设置 SSID / 密码" ;;
+            zte_g7615v2|zte_f7615uv3b|zte_g7615av5) WIFI_NOTE="MT7916 Wi-Fi 6（next 主线 mt76 驱动，已随机型 profile 编入）：首次开机在 LuCI「网络 → 无线」设置 SSID / 密码" ;;
             zte_g7715v5) WIFI_NOTE="Wi-Fi 7（ath12k / QCN9274，已随机型 profile 编入）；本机型当前仅出 initramfs 镜像" ;;
             *)           WIFI_NOTE="WiFi 以机型与实际配置为准（首次开机可在 LuCI 中设置）" ;;
           esac
@@ -608,7 +643,7 @@ jobs:
           | 项目 | 内容 |
           | --- | --- |
           | 机型 | \`${DEVICE}\` |
-          | 固件版本 | \`ImmortalWrt 25.12-next-${BUILD_DATE}\`（Next v3.0 分支，LuCI 系统信息里显示的就是这个版本号） |
+          | 固件版本 | \`ImmortalWrt 25.12-v4.0-${BUILD_DATE}\`（ZWRT v4.0 / ZFP V4.0，next 分支，LuCI 系统信息里显示的就是这个版本号） |
           | 编译日期 | ${DATE_DISPLAY} |
           | 代码提交 | \`${GITHUB_SHA}\` |
           | 构建记录 | [Actions run #${GITHUB_RUN_NUMBER}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |
@@ -630,6 +665,11 @@ jobs:
           - \`*-initramfs.itb\`：内存启动镜像（不写闪存，用于验证/救砖调试）
           - \`*-initramfs-factory.bin\`：工厂/救砖包
           - 下载后请先核对 \`sha256sums\`，避免文件损坏
+
+          ## ZFP V4.0 自检
+
+          本固件为 ZWRT v4.0（三层硬件加速 + 双 SoC 微码平权）。刷机后可在 SSH 执行
+          \`zwrt-ppu-selftest\` 一键核验各加速域状态（PASS / FAIL / SKIP）；提交 Issue 前请附上其输出。
           EOF
 
           # 附加插件说明以 manifest 真实包名为准；has_pkg 对虚拟包 miniupnpd 做别名映射。
@@ -691,7 +731,7 @@ jobs:
           } >> "${EXTRA_NOTE}"
 
           case "${DEVICE}" in
-            zte_g7615v2|zte_f7615uv3b|zte_g7615av5) echo "- **WiFi 驱动**：Next 主线 mt76（kmod-mt7915e + kmod-mt7916-firmware + wpad-openssl + zte-wlan-caldata，随机型 profile 自动编入），开源方案" >> "${EXTRA_NOTE}" ;;
+            zte_g7615v2|zte_f7615uv3b|zte_g7615av5) echo "- **WiFi 驱动**：next 主线 mt76（kmod-mt7915e + kmod-mt7916-firmware + wpad-openssl + zte-wlan-caldata，随机型 profile 自动编入），开源方案" >> "${EXTRA_NOTE}" ;;
             zte_g7715v5) echo "- **WiFi 驱动**：Wi-Fi 7（ath12k + ath12k-firmware-qcn9274 + wpad-openssl，随机型 profile 自动编入）" >> "${EXTRA_NOTE}"
               echo "- **注意**：G7715V5 当前仅提供 initramfs 内存镜像，无 sysupgrade 刷机包" >> "${EXTRA_NOTE}" ;;
           esac
@@ -742,14 +782,14 @@ jobs:
 
       - name: Summary
         run: |
-          echo "### 自动发布结果（Next v3.0 分支）" >> "$GITHUB_STEP_SUMMARY"
+          echo "### 自动发布结果（ZWRT v4.0 / ZFP V4.0，next 分支）" >> "$GITHUB_STEP_SUMMARY"
           echo "- 源码分支：next（fork 的 next 分支）" >> "$GITHUB_STEP_SUMMARY"
           echo "- 机型：${DEVICE}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Release tag：${DEVICE}-next-${{ steps.date.outputs.stamp }}" >> "$GITHUB_STEP_SUMMARY"
           echo "- 固件日期后缀：${{ steps.date.outputs.date }}" >> "$GITHUB_STEP_SUMMARY"
           echo "- 固定内置：ttyd / upnp" >> "$GITHUB_STEP_SUMMARY"
           echo "- WiFi：由机型 profile 自动带出（MT7916=mt76 / G7715V5=ath12k Wi-Fi 7），无单独开关" >> "$GITHUB_STEP_SUMMARY"
-          echo "- 选装开关：initramfs=${WITH_INITRAMFS}、iptv=${WITH_IPTV}、rtp2httpd=${WITH_RTP2HTTPD}、vantage=${WITH_VANTAGE}、vantage_extras=${WITH_VANTAGE_EXTRAS}、ghboost=${WITH_GHBOOST}、prism=${WITH_PRISM}、flowproxy=${WITH_FLOWPROXY}、dae=${WITH_DAE}、lumen=${WITH_LUMEN}、fwupdate=${WITH_FWUPDATE}、aerowrt=${WITH_THEME_AEROWRT}、lxc=${WITH_LXC}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 选装开关：initramfs=${WITH_INITRAMFS}、iptv=${WITH_IPTV}、rtp2httpd=${WITH_RTP2HTTPD}、vantage=${WITH_VANTAGE}、vantage_extras=${WITH_VANTAGE_EXTRAS}、ghboost=${WITH_GHBOOST}、prism=${WITH_PRISM}、flowproxy=${WITH_FLOWPROXY}、dae=${WITH_DAE}、lumen=${WITH_LUMEN}、fwupdate=${WITH_FWUPDATE}、aerowrt=${WITH_THEME_AEROWRT}、lxc=${WITH_LXC}、mesh=${WITH_MESH}、fttr=${WITH_FTTR}" >> "$GITHUB_STEP_SUMMARY"
           if [ -n "${EXTRA_PACKAGES}" ]; then
             echo "- 额外软件包：${EXTRA_PACKAGES}" >> "$GITHUB_STEP_SUMMARY"
           fi
