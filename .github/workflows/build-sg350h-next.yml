@@ -116,7 +116,7 @@ on:
         description: 'FTTR 光链路（luci-app-zte-fttr + zte-fttrd，ZX279133 全系可编入，含 SG350H）'
         required: false
         type: boolean
-        default: false
+        default: true
       extra_packages:
         description: '其他额外软件包（空格分隔，例如：luci-app-openclash aria2）'
         required: false
