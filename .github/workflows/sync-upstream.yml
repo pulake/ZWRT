@@ -7,7 +7,7 @@ name: Sync Upstream (next)
 
 on:
   schedule:
-    - cron: '0 18 * * *'   # 次日 02:00 北京时间
+#    - cron: '0 18 * * *'   # 次日 02:00 北京时间
   workflow_dispatch:
     inputs:
       dry_run:
